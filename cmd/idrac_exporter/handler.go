@@ -31,7 +31,11 @@ const landingPageTemplate = `<html lang="en">
 <body style="font-family: sans-serif">
 <h2>iDRAC Exporter</h2>
 <div>Build information: version=%s revision=%s</div>
-<ul><li><a href="/metrics">Metrics</a> (needs <code>target</code> parameter)</li></ul>
+<ul>
+<li><a href="/metrics">Metrics</a> (needs <code>target</code> parameter)</li>
+<li>Optional <code>chassis</code> parameter to select specific chassis (0-based index)</li>
+<li>Example: <code>/metrics?target=192.168.1.1&chassis=0</code></li>
+</ul>
 </body>
 </html>
 `
@@ -70,9 +74,11 @@ func metricsHandler(rsp http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	log.Debug("Handling request from %s for host %s", req.Host, target)
+	chassis := req.URL.Query().Get("chassis")
 
-	c, err := collector.GetCollector(target)
+	log.Debug("Handling request from %s for host %s (chassis: %s)", req.Host, target, chassis)
+
+	c, err := collector.GetCollector(target, chassis)
 	if err != nil {
 		errorMsg := fmt.Sprintf("Error instantiating metrics collector for host %s: %v", target, err)
 		log.Error("%v", errorMsg)
@@ -80,7 +86,7 @@ func metricsHandler(rsp http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	log.Debug("Collecting metrics for host %s", target)
+	log.Debug("Collecting metrics for host %s (chassis: %s)", target, chassis)
 
 	metrics, err := c.Gather()
 	if err != nil {

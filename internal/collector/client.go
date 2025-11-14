@@ -23,18 +23,19 @@ const (
 )
 
 type Client struct {
-	redfish *Redfish
-	vendor  int
-	version int
-	path    struct {
+	redfish      *Redfish
+	vendor       int
+	version      int
+	chassisIndex int
+	path         struct {
 		System           string
-		Thermal          string
-		ThermalSubsystem string
-		Power            string
-		PowerSubsystem   string
+		Thermal          []string
+		ThermalSubsystem []string
+		Power            []string
+		PowerSubsystem   []string
 		Storage          string
 		Memory           string
-		Network          string
+		Network          []string
 		Event            string
 		Processors       string
 		DellOEM          string
@@ -43,7 +44,8 @@ type Client struct {
 
 func NewClient(h *config.HostConfig) *Client {
 	client := &Client{
-		redfish: NewRedfish(h),
+		redfish:      NewRedfish(h),
+		chassisIndex: h.ChassisIndex,
 	}
 
 	client.redfish.CreateSession()
@@ -77,16 +79,55 @@ func (client *Client) findAllEndpoints() bool {
 
 	client.path.System = group.Members[0].OdataId
 
-	// Chassis
+	// Chassis - get the collection and select the specified chassis
 	ok = client.redfish.Get(root.Chassis.OdataId, &group)
 	if !ok {
 		return false
 	}
 
-	// Thermal and Power
-	ok = client.redfish.Get(group.Members[0].OdataId, &chassis)
+	// Determine which chassis to use
+	chassisIndex := client.chassisIndex
+	if chassisIndex < 0 || chassisIndex >= len(group.Members) {
+		// Use first chassis if index is invalid or not specified
+		chassisIndex = 0
+	}
+
+	if chassisIndex >= len(group.Members) {
+		return false // No chassis available at the specified index
+	}
+
+	// Get the specified chassis
+	ok = client.redfish.Get(group.Members[chassisIndex].OdataId, &chassis)
 	if !ok {
 		return false
+	}
+
+	// Initialize slices for chassis paths
+	client.path.Thermal = make([]string, 0)
+	client.path.ThermalSubsystem = make([]string, 0)
+	client.path.Power = make([]string, 0)
+	client.path.PowerSubsystem = make([]string, 0)
+	client.path.Network = make([]string, 0)
+
+	// Collect paths from the selected chassis
+	if chassis.Thermal.OdataId != "" {
+		client.path.Thermal = append(client.path.Thermal, chassis.Thermal.OdataId)
+	}
+
+	if chassis.ThermalSubsystem.OdataId != "" {
+		client.path.ThermalSubsystem = append(client.path.ThermalSubsystem, chassis.ThermalSubsystem.OdataId)
+	}
+
+	if chassis.Power.OdataId != "" {
+		client.path.Power = append(client.path.Power, chassis.Power.OdataId)
+	}
+
+	if chassis.PowerSubsystem.OdataId != "" {
+		client.path.PowerSubsystem = append(client.path.PowerSubsystem, chassis.PowerSubsystem.OdataId)
+	}
+
+	if chassis.NetworkAdapters.OdataId != "" {
+		client.path.Network = append(client.path.Network, chassis.NetworkAdapters.OdataId)
 	}
 
 	ok = client.redfish.Get(client.path.System, &system)
@@ -96,11 +137,6 @@ func (client *Client) findAllEndpoints() bool {
 
 	client.path.Storage = system.Storage.OdataId
 	client.path.Memory = system.Memory.OdataId
-	client.path.Network = chassis.NetworkAdapters.OdataId
-	client.path.Thermal = chassis.Thermal.OdataId
-	client.path.ThermalSubsystem = chassis.ThermalSubsystem.OdataId
-	client.path.Power = chassis.Power.OdataId
-	client.path.PowerSubsystem = chassis.PowerSubsystem.OdataId
 	client.path.Processors = system.Processors.OdataId
 
 	// Vendor
@@ -189,121 +225,135 @@ func (client *Client) findAllEndpoints() bool {
 }
 
 func (client *Client) RefreshSensorsNew(mc *Collector, ch chan<- prometheus.Metric) bool {
-	thermal := ThermalSubsystem{}
-	ok := client.redfish.Get(client.path.ThermalSubsystem, &thermal)
-	if !ok {
-		return false
-	}
+	success := false
 
-	if thermal.Fans.OdataId != "" {
-		group := GroupResponse{}
-		ok := client.redfish.Get(thermal.Fans.OdataId, &group)
+	// Iterate through all ThermalSubsystem paths from all chassis
+	for _, thermalSubsystemPath := range client.path.ThermalSubsystem {
+		thermal := ThermalSubsystem{}
+		ok := client.redfish.Get(thermalSubsystemPath, &thermal)
 		if !ok {
-			return false
+			continue
 		}
 
-		for _, c := range group.Members.GetLinks() {
-			fan := ThermalFan{}
-			ok = client.redfish.Get(c, &fan)
+		success = true
+
+		if thermal.Fans.OdataId != "" {
+			group := GroupResponse{}
+			ok := client.redfish.Get(thermal.Fans.OdataId, &group)
 			if !ok {
-				return false
-			}
-
-			units := "percent"
-			value := 0.0
-
-			if fan.SpeedPercent.SpeedRPM != nil {
-				units = "rpm"
-				value = *fan.SpeedPercent.SpeedRPM
-			} else if fan.SpeedPercent.Reading != nil {
-				value = *fan.SpeedPercent.Reading
-			} else {
 				continue
 			}
 
-			mc.NewSensorsFanHealth(ch, fan.Id, fan.Name, fan.Status.Health)
-			mc.NewSensorsFanSpeed(ch, value, fan.Id, fan.Name, strings.ToLower(units))
-		}
-
-	}
-
-	if thermal.ThermalMetrics.OdataId != "" {
-		temp := ThermalMetrics{}
-		ok := client.redfish.Get(thermal.ThermalMetrics.OdataId, &temp)
-		if !ok {
-			return false
-		}
-
-		for n, c := range temp.TemperatureReadingsCelsius {
-			if c.Reading != nil {
-				name := ""
-				if client.vendor == DELL {
-					c.DeviceName = ""
+			for _, c := range group.Members.GetLinks() {
+				fan := ThermalFan{}
+				ok = client.redfish.Get(c, &fan)
+				if !ok {
+					continue
 				}
 
-				if c.DeviceName != "" {
-					name = c.DeviceName
-				} else if c.DataSourceUri != "" {
-					s := strings.Split(c.DataSourceUri, "/")
-					name = s[len(s)-1]
+				units := "percent"
+				value := 0.0
+
+				if fan.SpeedPercent.SpeedRPM != nil {
+					units = "rpm"
+					value = *fan.SpeedPercent.SpeedRPM
+				} else if fan.SpeedPercent.Reading != nil {
+					value = *fan.SpeedPercent.Reading
+				} else {
+					continue
 				}
 
-				mc.NewSensorsTemperature(ch, *c.Reading, strconv.Itoa(n), name, "celsius")
+				mc.NewSensorsFanHealth(ch, fan.Id, fan.Name, fan.Status.Health)
+				mc.NewSensorsFanSpeed(ch, value, fan.Id, fan.Name, strings.ToLower(units))
+			}
+
+		}
+
+		if thermal.ThermalMetrics.OdataId != "" {
+			temp := ThermalMetrics{}
+			ok := client.redfish.Get(thermal.ThermalMetrics.OdataId, &temp)
+			if !ok {
+				continue
+			}
+
+			for n, c := range temp.TemperatureReadingsCelsius {
+				if c.Reading != nil {
+					name := ""
+					if client.vendor == DELL {
+						c.DeviceName = ""
+					}
+
+					if c.DeviceName != "" {
+						name = c.DeviceName
+					} else if c.DataSourceUri != "" {
+						s := strings.Split(c.DataSourceUri, "/")
+						name = s[len(s)-1]
+					}
+
+					mc.NewSensorsTemperature(ch, *c.Reading, strconv.Itoa(n), name, "celsius")
+				}
 			}
 		}
 	}
 
-	return true
+	return success
 }
 
 func (client *Client) RefreshSensorsOld(mc *Collector, ch chan<- prometheus.Metric) bool {
-	resp := ThermalResponse{}
-	ok := client.redfish.Get(client.path.Thermal, &resp)
-	if !ok {
-		return false
+	success := false
+
+	// Iterate through all Thermal paths from all chassis
+	for _, thermalPath := range client.path.Thermal {
+		resp := ThermalResponse{}
+		ok := client.redfish.Get(thermalPath, &resp)
+		if !ok {
+			continue
+		}
+
+		success = true
+
+		for n, t := range resp.Temperatures {
+			if t.Status.State != StateEnabled {
+				continue
+			}
+
+			if t.ReadingCelsius < 0 {
+				continue
+			}
+
+			id := t.GetId(n)
+			mc.NewSensorsTemperature(ch, t.ReadingCelsius, id, t.Name, "celsius")
+		}
+
+		for n, f := range resp.Fans {
+			if f.Status.State != StateEnabled {
+				continue
+			}
+
+			name := f.GetName()
+			if name == "" {
+				continue
+			}
+
+			units := f.GetUnits()
+			if units == "" {
+				continue
+			}
+
+			id := f.GetId(n)
+			mc.NewSensorsFanHealth(ch, id, name, f.Status.Health)
+			mc.NewSensorsFanSpeed(ch, f.GetReading(), id, name, strings.ToLower(units))
+		}
 	}
 
-	for n, t := range resp.Temperatures {
-		if t.Status.State != StateEnabled {
-			continue
-		}
-
-		if t.ReadingCelsius < 0 {
-			continue
-		}
-
-		id := t.GetId(n)
-		mc.NewSensorsTemperature(ch, t.ReadingCelsius, id, t.Name, "celsius")
-	}
-
-	for n, f := range resp.Fans {
-		if f.Status.State != StateEnabled {
-			continue
-		}
-
-		name := f.GetName()
-		if name == "" {
-			continue
-		}
-
-		units := f.GetUnits()
-		if units == "" {
-			continue
-		}
-
-		id := f.GetId(n)
-		mc.NewSensorsFanHealth(ch, id, name, f.Status.Health)
-		mc.NewSensorsFanSpeed(ch, f.GetReading(), id, name, strings.ToLower(units))
-	}
-
-	return true
+	return success
 }
 
 func (client *Client) RefreshSensors(mc *Collector, ch chan<- prometheus.Metric) bool {
-	if client.path.Thermal != "" {
+	if len(client.path.Thermal) > 0 {
 		return client.RefreshSensorsOld(mc, ch)
 	}
-	if client.path.ThermalSubsystem != "" {
+	if len(client.path.ThermalSubsystem) > 0 {
 		return client.RefreshSensorsNew(mc, ch)
 	}
 	return true
@@ -368,195 +418,220 @@ func (client *Client) RefreshProcessors(mc *Collector, ch chan<- prometheus.Metr
 }
 
 func (client *Client) RefreshNetwork(mc *Collector, ch chan<- prometheus.Metric) bool {
-	group := GroupResponse{}
-	ok := client.redfish.Get(client.path.Network, &group)
-	if !ok {
-		return false
-	}
+	success := false
 
-	for _, c := range group.Members.GetLinks() {
-		ni := NetworkAdapter{}
-		ok = client.redfish.Get(c, &ni)
+	// Iterate through all Network paths from all chassis
+	for _, networkPath := range client.path.Network {
+		group := GroupResponse{}
+		ok := client.redfish.Get(networkPath, &group)
 		if !ok {
-			return false
+			continue
 		}
 
-		mc.NewNetworkAdapterInfo(ch, &ni)
-		mc.NewNetworkAdapterHealth(ch, &ni)
+		success = true
 
-		ports := GroupResponse{}
-		ok = client.redfish.Get(ni.GetPorts(), &ports)
-		if !ok {
-			return false
-		}
-
-		for _, c := range ports.Members.GetLinks() {
-			port := NetworkPort{}
-			ok = client.redfish.Get(c, &port)
+		for _, c := range group.Members.GetLinks() {
+			ni := NetworkAdapter{}
+			ok = client.redfish.Get(c, &ni)
 			if !ok {
-				return false
+				continue
 			}
 
-			// Issue #92
-			if client.vendor == DELL {
-				if ni.Id == port.Id {
-					s := strings.Split(c, "/")
-					port.Id = s[len(s)-1]
+			mc.NewNetworkAdapterInfo(ch, &ni)
+			mc.NewNetworkAdapterHealth(ch, &ni)
+
+			ports := GroupResponse{}
+			ok = client.redfish.Get(ni.GetPorts(), &ports)
+			if !ok {
+				continue
+			}
+
+			for _, c := range ports.Members.GetLinks() {
+				port := NetworkPort{}
+				ok = client.redfish.Get(c, &port)
+				if !ok {
+					continue
 				}
-			}
 
-			mc.NewNetworkPortHealth(ch, ni.Id, &port)
-			mc.NewNetworkPortCurrentSpeed(ch, ni.Id, &port)
-			mc.NewNetworkPortMaxSpeed(ch, ni.Id, &port)
-			mc.NewNetworkPortLinkUp(ch, ni.Id, &port)
+				// Issue #92
+				if client.vendor == DELL {
+					if ni.Id == port.Id {
+						s := strings.Split(c, "/")
+						port.Id = s[len(s)-1]
+					}
+				}
+
+				mc.NewNetworkPortHealth(ch, ni.Id, &port)
+				mc.NewNetworkPortCurrentSpeed(ch, ni.Id, &port)
+				mc.NewNetworkPortMaxSpeed(ch, ni.Id, &port)
+				mc.NewNetworkPortLinkUp(ch, ni.Id, &port)
+			}
 		}
 	}
 
-	return true
+	return success
 }
 
 func (client *Client) RefreshPowerNew(mc *Collector, ch chan<- prometheus.Metric) bool {
-	power := PowerSubsystem{}
-	ok := client.redfish.Get(client.path.PowerSubsystem, &power)
-	if !ok {
-		return false
-	}
+	success := false
 
-	// global CapacityWatts?
-
-	if power.PowerSupplies.OdataId == "" {
-		return true
-	}
-
-	group := GroupResponse{}
-	ok = client.redfish.Get(power.PowerSupplies.OdataId, &group)
-	if !ok {
-		return false
-	}
-
-	for _, c := range group.Members.GetLinks() {
-		psu := PowerSupply{}
-		ok = client.redfish.Get(c, &psu)
+	// Iterate through all PowerSubsystem paths from all chassis
+	for _, powerSubsystemPath := range client.path.PowerSubsystem {
+		power := PowerSubsystem{}
+		ok := client.redfish.Get(powerSubsystemPath, &power)
 		if !ok {
-			return false
+			continue
 		}
 
-		mc.NewPowerSupplyHealth(ch, psu.Status.Health, psu.Id)
-		mc.NewPowerSupplyCapacityWatts(ch, psu.PowerCapacityWatts, psu.Id)
+		success = true
 
-		if psu.Metrics.OdataId != "" {
-			m := PowerSupplyMetrics{}
-			ok = client.redfish.Get(psu.Metrics.OdataId, &m)
+		// global CapacityWatts?
+
+		if power.PowerSupplies.OdataId == "" {
+			continue
+		}
+
+		group := GroupResponse{}
+		ok = client.redfish.Get(power.PowerSupplies.OdataId, &group)
+		if !ok {
+			continue
+		}
+
+		for _, c := range group.Members.GetLinks() {
+			psu := PowerSupply{}
+			ok = client.redfish.Get(c, &psu)
 			if !ok {
-				return false
+				continue
 			}
 
-			if m.InputVoltage != nil {
-				mc.NewPowerSupplyInputVoltage(ch, m.InputVoltage.Reading, psu.Id)
-			}
+			mc.NewPowerSupplyHealth(ch, psu.Status.Health, psu.Id)
+			mc.NewPowerSupplyCapacityWatts(ch, psu.PowerCapacityWatts, psu.Id)
 
-			if m.InputPowerWatts != nil {
-				mc.NewPowerSupplyInputWatts(ch, m.InputPowerWatts.Reading, psu.Id)
-			}
+			if psu.Metrics.OdataId != "" {
+				m := PowerSupplyMetrics{}
+				ok = client.redfish.Get(psu.Metrics.OdataId, &m)
+				if !ok {
+					continue
+				}
 
-			if m.OutputPowerWatts != nil {
-				mc.NewPowerSupplyOutputWatts(ch, m.OutputPowerWatts.Reading, psu.Id)
+				if m.InputVoltage != nil {
+					mc.NewPowerSupplyInputVoltage(ch, m.InputVoltage.Reading, psu.Id)
+				}
+
+				if m.InputPowerWatts != nil {
+					mc.NewPowerSupplyInputWatts(ch, m.InputPowerWatts.Reading, psu.Id)
+				}
+
+				if m.OutputPowerWatts != nil {
+					mc.NewPowerSupplyOutputWatts(ch, m.OutputPowerWatts.Reading, psu.Id)
+				}
 			}
 		}
 	}
 
-	return true
+	return success
 }
 
 func (client *Client) RefreshPowerOld(mc *Collector, ch chan<- prometheus.Metric) bool {
-	resp := PowerResponse{}
-	ok := client.redfish.Get(client.path.Power, &resp)
-	if !ok {
-		return false
-	}
+	success := false
+	psuIndex := 0
+	pcIndex := 0
 
-	// Issue #121
-	if (client.vendor == FUJITSU) && (resp.Oem.TsFujitsu != nil) {
-		for n, p := range resp.PowerSupplies {
-			if len(p.Name) == 0 {
-				continue
-			}
-			for _, v := range resp.Oem.TsFujitsu.ChassisPowerSensors {
-				if (v.EntityID == "Power Supply") && strings.HasPrefix(v.Designation, p.Name) {
-					resp.PowerSupplies[n].PowerInputWatts = v.CurrentPowerConsumptionW
-				}
-			}
+	// Iterate through all Power paths from all chassis
+	for _, powerPath := range client.path.Power {
+		resp := PowerResponse{}
+		ok := client.redfish.Get(powerPath, &resp)
+		if !ok {
+			continue
 		}
-		if cp := resp.Oem.TsFujitsu.ChassisPowerConsumption; cp != nil {
-			if len(resp.PowerControl) > 0 {
-				pc := &resp.PowerControl[0]
-				if cp.CurrentPowerConsumptionW > 0 {
-					pc.PowerConsumedWatts = cp.CurrentPowerConsumptionW
+
+		success = true
+
+		// Issue #121
+		if (client.vendor == FUJITSU) && (resp.Oem.TsFujitsu != nil) {
+			for n, p := range resp.PowerSupplies {
+				if len(p.Name) == 0 {
+					continue
 				}
-				if cp.CurrentMaximumPowerW > 0 {
-					pc.PowerCapacityWatts = cp.CurrentMaximumPowerW
+				for _, v := range resp.Oem.TsFujitsu.ChassisPowerSensors {
+					if (v.EntityID == "Power Supply") && strings.HasPrefix(v.Designation, p.Name) {
+						resp.PowerSupplies[n].PowerInputWatts = v.CurrentPowerConsumptionW
+					}
 				}
-				if pc.PowerMetrics == nil {
-					pc.PowerMetrics = &PowerMetrics{
-						AvgConsumedWatts: cp.AveragePowerW,
-						MaxConsumedWatts: cp.PeakPowerW,
-						MinConsumedWatts: cp.MinimumPowerW,
+			}
+			if cp := resp.Oem.TsFujitsu.ChassisPowerConsumption; cp != nil {
+				if len(resp.PowerControl) > 0 {
+					pc := &resp.PowerControl[0]
+					if cp.CurrentPowerConsumptionW > 0 {
+						pc.PowerConsumedWatts = cp.CurrentPowerConsumptionW
+					}
+					if cp.CurrentMaximumPowerW > 0 {
+						pc.PowerCapacityWatts = cp.CurrentMaximumPowerW
+					}
+					if pc.PowerMetrics == nil {
+						pc.PowerMetrics = &PowerMetrics{
+							AvgConsumedWatts: cp.AveragePowerW,
+							MaxConsumedWatts: cp.PeakPowerW,
+							MinConsumedWatts: cp.MinimumPowerW,
+						}
 					}
 				}
 			}
 		}
-	}
 
-	for i, psu := range resp.PowerSupplies {
-		// Status is missing, but information is there
-		if client.vendor == INVENTEC {
-			psu.Status.State = StateEnabled
-		}
+		for _, psu := range resp.PowerSupplies {
+			// Status is missing, but information is there
+			if client.vendor == INVENTEC {
+				psu.Status.State = StateEnabled
+			}
 
-		// Issue #116
-		if (client.vendor == HPE) && (client.version == 4) {
-			if psu.FirmwareVersion == "0.00" {
+			// Issue #116
+			if (client.vendor == HPE) && (client.version == 4) {
+				if psu.FirmwareVersion == "0.00" {
+					continue
+				}
+			}
+
+			if psu.Status.State != StateEnabled {
 				continue
 			}
+
+			id := strconv.Itoa(psuIndex)
+			psuIndex++
+			mc.NewPowerSupplyHealth(ch, psu.Status.Health, id)
+			mc.NewPowerSupplyInputWatts(ch, psu.PowerInputWatts, id)
+			mc.NewPowerSupplyInputVoltage(ch, psu.LineInputVoltage, id)
+			mc.NewPowerSupplyOutputWatts(ch, psu.GetOutputPower(), id)
+			mc.NewPowerSupplyCapacityWatts(ch, psu.PowerCapacityWatts, id)
+			mc.NewPowerSupplyEfficiencyPercent(ch, psu.EfficiencyPercent, id)
 		}
 
-		if psu.Status.State != StateEnabled {
-			continue
-		}
+		for _, pc := range resp.PowerControl {
+			id := strconv.Itoa(pcIndex)
+			pcIndex++
+			mc.NewPowerControlConsumedWatts(ch, pc.PowerConsumedWatts, id, pc.Name)
+			mc.NewPowerControlCapacityWatts(ch, pc.PowerCapacityWatts, id, pc.Name)
 
-		id := strconv.Itoa(i)
-		mc.NewPowerSupplyHealth(ch, psu.Status.Health, id)
-		mc.NewPowerSupplyInputWatts(ch, psu.PowerInputWatts, id)
-		mc.NewPowerSupplyInputVoltage(ch, psu.LineInputVoltage, id)
-		mc.NewPowerSupplyOutputWatts(ch, psu.GetOutputPower(), id)
-		mc.NewPowerSupplyCapacityWatts(ch, psu.PowerCapacityWatts, id)
-		mc.NewPowerSupplyEfficiencyPercent(ch, psu.EfficiencyPercent, id)
+			if pc.PowerMetrics == nil {
+				continue
+			}
+
+			pm := pc.PowerMetrics
+			mc.NewPowerControlMinConsumedWatts(ch, pm.MinConsumedWatts, id, pc.Name)
+			mc.NewPowerControlMaxConsumedWatts(ch, pm.MaxConsumedWatts, id, pc.Name)
+			mc.NewPowerControlAvgConsumedWatts(ch, pm.AvgConsumedWatts, id, pc.Name)
+			mc.NewPowerControlInterval(ch, pm.IntervalInMinutes, id, pc.Name)
+		}
 	}
 
-	for i, pc := range resp.PowerControl {
-		id := strconv.Itoa(i)
-		mc.NewPowerControlConsumedWatts(ch, pc.PowerConsumedWatts, id, pc.Name)
-		mc.NewPowerControlCapacityWatts(ch, pc.PowerCapacityWatts, id, pc.Name)
-
-		if pc.PowerMetrics == nil {
-			continue
-		}
-
-		pm := pc.PowerMetrics
-		mc.NewPowerControlMinConsumedWatts(ch, pm.MinConsumedWatts, id, pc.Name)
-		mc.NewPowerControlMaxConsumedWatts(ch, pm.MaxConsumedWatts, id, pc.Name)
-		mc.NewPowerControlAvgConsumedWatts(ch, pm.AvgConsumedWatts, id, pc.Name)
-		mc.NewPowerControlInterval(ch, pm.IntervalInMinutes, id, pc.Name)
-	}
-
-	return true
+	return success
 }
 
 func (client *Client) RefreshPower(mc *Collector, ch chan<- prometheus.Metric) bool {
-	if client.path.Power != "" {
+	if len(client.path.Power) > 0 {
 		return client.RefreshPowerOld(mc, ch)
 	}
-	if client.path.PowerSubsystem != "" {
+	if len(client.path.PowerSubsystem) > 0 {
 		return client.RefreshPowerNew(mc, ch)
 	}
 	return true
