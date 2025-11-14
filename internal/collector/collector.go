@@ -3,6 +3,7 @@ package collector
 import (
 	"fmt"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -647,12 +648,28 @@ func Reset(target string) {
 	mu.Unlock()
 }
 
-func GetCollector(target string) (*Collector, error) {
+func GetCollector(target string, chassisParam string) (*Collector, error) {
+	// Parse chassis parameter (0-based index)
+	chassisIndex := -1 // -1 means first available (default)
+	if chassisParam != "" {
+		var err error
+		chassisIndex, err = strconv.Atoi(chassisParam)
+		if err != nil || chassisIndex < 0 {
+			return nil, fmt.Errorf("invalid chassis parameter: must be a non-negative integer")
+		}
+	}
+
+	// Create unique collector key including chassis index
+	collectorKey := target
+	if chassisIndex >= 0 {
+		collectorKey = fmt.Sprintf("%s_chassis_%d", target, chassisIndex)
+	}
+
 	mu.Lock()
-	collector, ok := collectors[target]
+	collector, ok := collectors[collectorKey]
 	if !ok {
 		collector = NewCollector()
-		collectors[target] = collector
+		collectors[collectorKey] = collector
 	}
 	mu.Unlock()
 
@@ -666,6 +683,7 @@ func GetCollector(target string) (*Collector, error) {
 		if host == nil {
 			return nil, fmt.Errorf("failed to get host information")
 		}
+		host.ChassisIndex = chassisIndex
 		c := NewClient(host)
 		if c == nil {
 			return nil, fmt.Errorf("failed to instantiate new client")

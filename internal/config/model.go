@@ -3,12 +3,13 @@ package config
 import "sync"
 
 type HostConfig struct {
-	Username  string `yaml:"username"`
-	Password  string `yaml:"password"`
-	Scheme    string `yaml:"scheme"`
-	Port      uint   `yaml:"port"`
-	BasicAuth bool   `yaml:"use_basic_auth"`
-	Hostname  string
+	Username     string `yaml:"username"`
+	Password     string `yaml:"password"`
+	Scheme       string `yaml:"scheme"`
+	Port         uint   `yaml:"port"`
+	BasicAuth    bool   `yaml:"use_basic_auth"`
+	Hostname     string
+	ChassisIndex int // Index of chassis to collect from (0-based, -1 for first available)
 }
 
 type CollectConfig struct {

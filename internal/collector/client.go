@@ -23,10 +23,11 @@ const (
 )
 
 type Client struct {
-	redfish *Redfish
-	vendor  int
-	version int
-	path    struct {
+	redfish      *Redfish
+	vendor       int
+	version      int
+	chassisIndex int
+	path         struct {
 		System           string
 		Thermal          []string
 		ThermalSubsystem []string
@@ -43,7 +44,8 @@ type Client struct {
 
 func NewClient(h *config.HostConfig) *Client {
 	client := &Client{
-		redfish: NewRedfish(h),
+		redfish:      NewRedfish(h),
+		chassisIndex: h.ChassisIndex,
 	}
 
 	client.redfish.CreateSession()
@@ -77,50 +79,55 @@ func (client *Client) findAllEndpoints() bool {
 
 	client.path.System = group.Members[0].OdataId
 
-	// Chassis - iterate through all chassis members
+	// Chassis - get the collection and select the specified chassis
 	ok = client.redfish.Get(root.Chassis.OdataId, &group)
 	if !ok {
 		return false
 	}
 
-	// Initialize slices for multiple chassis
+	// Determine which chassis to use
+	chassisIndex := client.chassisIndex
+	if chassisIndex < 0 || chassisIndex >= len(group.Members) {
+		// Use first chassis if index is invalid or not specified
+		chassisIndex = 0
+	}
+
+	if chassisIndex >= len(group.Members) {
+		return false // No chassis available at the specified index
+	}
+
+	// Get the specified chassis
+	ok = client.redfish.Get(group.Members[chassisIndex].OdataId, &chassis)
+	if !ok {
+		return false
+	}
+
+	// Initialize slices for chassis paths
 	client.path.Thermal = make([]string, 0)
 	client.path.ThermalSubsystem = make([]string, 0)
 	client.path.Power = make([]string, 0)
 	client.path.PowerSubsystem = make([]string, 0)
 	client.path.Network = make([]string, 0)
 
-	// Iterate through all chassis members
-	for _, chassisMember := range group.Members {
-		ok = client.redfish.Get(chassisMember.OdataId, &chassis)
-		if !ok {
-			continue // Skip chassis that fail to load
-		}
+	// Collect paths from the selected chassis
+	if chassis.Thermal.OdataId != "" {
+		client.path.Thermal = append(client.path.Thermal, chassis.Thermal.OdataId)
+	}
 
-		// Collect Thermal paths from each chassis
-		if chassis.Thermal.OdataId != "" {
-			client.path.Thermal = append(client.path.Thermal, chassis.Thermal.OdataId)
-		}
+	if chassis.ThermalSubsystem.OdataId != "" {
+		client.path.ThermalSubsystem = append(client.path.ThermalSubsystem, chassis.ThermalSubsystem.OdataId)
+	}
 
-		// Collect ThermalSubsystem paths from each chassis
-		if chassis.ThermalSubsystem.OdataId != "" {
-			client.path.ThermalSubsystem = append(client.path.ThermalSubsystem, chassis.ThermalSubsystem.OdataId)
-		}
+	if chassis.Power.OdataId != "" {
+		client.path.Power = append(client.path.Power, chassis.Power.OdataId)
+	}
 
-		// Collect Power paths from each chassis
-		if chassis.Power.OdataId != "" {
-			client.path.Power = append(client.path.Power, chassis.Power.OdataId)
-		}
+	if chassis.PowerSubsystem.OdataId != "" {
+		client.path.PowerSubsystem = append(client.path.PowerSubsystem, chassis.PowerSubsystem.OdataId)
+	}
 
-		// Collect PowerSubsystem paths from each chassis
-		if chassis.PowerSubsystem.OdataId != "" {
-			client.path.PowerSubsystem = append(client.path.PowerSubsystem, chassis.PowerSubsystem.OdataId)
-		}
-
-		// Collect NetworkAdapters paths from each chassis
-		if chassis.NetworkAdapters.OdataId != "" {
-			client.path.Network = append(client.path.Network, chassis.NetworkAdapters.OdataId)
-		}
+	if chassis.NetworkAdapters.OdataId != "" {
+		client.path.Network = append(client.path.Network, chassis.NetworkAdapters.OdataId)
 	}
 
 	ok = client.redfish.Get(client.path.System, &system)
